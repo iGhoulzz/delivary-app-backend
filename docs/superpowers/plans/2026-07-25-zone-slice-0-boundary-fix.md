@@ -16,7 +16,9 @@ The §17.19 backfill used `ST_Contains`, so boundary-point pickups were left NUL
 
 ## Deviation from the spec, flagged for review
 
-The design doc (§6) describes the corrective backfill as "an explicit, reviewed migration". This plan ships it as an **artisan command** instead. A migration runs automatically on `php artisan migrate` during deploy, which directly contradicts the locked decision that the backfill requires a production preflight report **and** explicit approval first. A command is the only vehicle that actually enforces that gate. Task 7 reflects this — raise it in review if you disagree.
+The design doc (§6) describes the corrective backfill as "an explicit, reviewed migration". This plan ships it as an **artisan command** instead. A migration runs automatically on `php artisan migrate` during deploy, which directly contradicts the locked requirement for a reviewed preflight report **and** explicit approval first. A command is the only vehicle that actually enforces that gate. Task 7 reflects this — raise it in review if you disagree.
+
+**There is no production environment yet.** Wherever this plan says the backfill needs review and approval, the target is any **persistent database** — a shared dev, staging, or demo instance whose order history someone relies on. On a freshly migrated database the backfill is a **no-op**, and that is the expected result. The gate is retained because it costs nothing now and this command becomes irreversible the moment real order history exists.
 
 ## Verified facts this plan depends on
 
@@ -119,40 +121,69 @@ Expected: PASS
 Append to the same file:
 
 ```php
-it('prefers an interior match over a shared-edge match', function (): void {
-    $world = TestWorld::create();
-
-    // A second active region whose NORTH edge is the first region's SOUTH edge
-    // (lat 32.70–32.80). The point (13.20, 32.80) is on that shared edge for the
-    // new region, but interior to neither — so ordering must be deterministic.
-    $ring = \Clickbar\Magellan\Data\Geometries\LineString::make([
-        \Clickbar\Magellan\Data\Geometries\Point::makeGeodetic(32.70, 13.10),
-        \Clickbar\Magellan\Data\Geometries\Point::makeGeodetic(32.70, 13.30),
-        \Clickbar\Magellan\Data\Geometries\Point::makeGeodetic(32.80, 13.30),
-        \Clickbar\Magellan\Data\Geometries\Point::makeGeodetic(32.80, 13.10),
-        \Clickbar\Magellan\Data\Geometries\Point::makeGeodetic(32.70, 13.10),
+/** An active region spanning a lat band across TestWorld's full lng extent. */
+function bandRegion(int $serviceAreaId, string $name, float $latSouth, float $latNorth): Region
+{
+    $ring = LineString::make([
+        Point::makeGeodetic($latSouth, 13.10),
+        Point::makeGeodetic($latSouth, 13.30),
+        Point::makeGeodetic($latNorth, 13.30),
+        Point::makeGeodetic($latNorth, 13.10),
+        Point::makeGeodetic($latSouth, 13.10),
     ], 4326);
 
-    \App\Models\Region::create([
-        'service_area_id' => $world['region']->service_area_id,
-        'name' => 'South Region',
-        'boundary' => \Clickbar\Magellan\Data\Geometries\Polygon::make([$ring], 4326),
+    return Region::create([
+        'service_area_id' => $serviceAreaId,
+        'name' => $name,
+        'boundary' => Polygon::make([$ring], 4326),
         'is_active' => true,
         'base_fee' => '20.00',
     ]);
+}
 
+function resolveAt(float $lng, float $lat): object
+{
     $service = app(PricingService::class);
     $method = (new ReflectionClass($service))->getMethod('resolveRegion');
     $method->setAccessible(true);
 
-    // Both regions COVER this point (it is on both their edges) — lowest id wins.
-    $resolved = $method->invoke($service, 13.20, 32.80);
-    expect($resolved->id)->toBe($world['region']->id);
+    return $method->invoke($service, $lng, $lat);
+}
 
-    // A point strictly inside South Region resolves there, not to the lower id.
-    $interior = $method->invoke($service, 13.20, 32.75);
-    expect($interior->name)->toBe('South Region');
+it('prefers an interior match over a shared-edge match', function (): void {
+    $world = TestWorld::create();
+
+    // TestWorld's region spans lat 32.80–32.95, so (13.20, 32.80) is on its SOUTH EDGE.
+    // This band spans 32.75–32.85, so the SAME point is strictly INTERIOR to it. The band
+    // is created second and therefore has the HIGHER id — so if the ST_Contains DESC term
+    // were dropped, the lowest-id tie-break alone would wrongly return TestWorld's region.
+    // That is what makes this test discriminating rather than incidental.
+    $overlapping = bandRegion($world['region']->service_area_id, 'Overlapping Band', 32.75, 32.85);
+    expect($overlapping->id)->toBeGreaterThan($world['region']->id);
+
+    expect(resolveAt(13.20, 32.80)->id)->toBe($overlapping->id);
 });
+
+it('breaks a pure shared-edge tie by lowest id', function (): void {
+    $world = TestWorld::create();
+
+    // This band's NORTH edge is exactly TestWorld's SOUTH edge, so (13.20, 32.80) lies on
+    // BOTH boundaries and is interior to neither. With no interior match to prefer, the
+    // ST_Contains term ties and the lowest id must win deterministically.
+    $south = bandRegion($world['region']->service_area_id, 'South Band', 32.70, 32.80);
+    expect($south->id)->toBeGreaterThan($world['region']->id);
+
+    expect(resolveAt(13.20, 32.80)->id)->toBe($world['region']->id);
+});
+```
+
+Add the imports these helpers need at the top of the file:
+
+```php
+use App\Models\Region;
+use Clickbar\Magellan\Data\Geometries\LineString;
+use Clickbar\Magellan\Data\Geometries\Point;
+use Clickbar\Magellan\Data\Geometries\Polygon;
 ```
 
 - [ ] **Step 6: Run both tests**
@@ -352,33 +383,95 @@ use Tests\Support\TestWorld;
 
 uses(RefreshDatabase::class);
 
-it('does not route returns through a deactivated region', function (): void {
-    $world = TestWorld::create();
-
-    // A second, far-away active office so the nearest-office fallback has a target.
-    $fallback = OfficeLocation::create([
-        'name' => 'Fallback Office',
-        'address' => 'Far away',
+/**
+ * TestWorld places its office ON the pickup point, so the nearest-office fallback would
+ * return that very same office — masking any region-filter bug. Move the region's office
+ * FAR away and put a separate active office AT the pickup, so the two code paths give
+ * different answers: region routing → far office, fallback → near office.
+ */
+function splitOffices(array $world): array
+{
+    $world['office']->forceFill([
         'location' => Point::makeGeodetic(31.00, 12.00),
+    ])->save();
+
+    $near = OfficeLocation::create([
+        'name' => 'Nearby Fallback Office',
+        'address' => 'Beside the pickup',
+        'location' => Point::makeGeodetic(32.8872, 13.1913),
         'is_active' => true,
     ]);
+
+    return ['far' => $world['office']->fresh(), 'near' => $near];
+}
+
+it('routes through the region office while the region is active', function (): void {
+    $world = TestWorld::create();
+    $o = splitOffices($world);
+
+    $office = app(ReturnOfficeResolver::class)
+        ->resolveForPickup(Point::makeGeodetic(32.8872, 13.1913));
+
+    // Region routing beats proximity — proves the region path ran, not the fallback.
+    expect($office->id)->toBe($o['far']->id);
+});
+
+it('does not route returns through a deactivated region', function (): void {
+    $world = TestWorld::create();
+    $o = splitOffices($world);
 
     $world['region']->forceFill(['is_active' => false])->save();
 
     $office = app(ReturnOfficeResolver::class)
         ->resolveForPickup(Point::makeGeodetic(32.8872, 13.1913));
 
-    expect($office->id)->toBe($fallback->id);
+    expect($office->id)->toBe($o['near']->id);
+});
+
+it('does not route returns through a deactivated service area', function (): void {
+    $world = TestWorld::create();
+    $o = splitOffices($world);
+
+    ServiceArea::query()
+        ->whereKey($world['region']->service_area_id)
+        ->update(['is_active' => false]);
+
+    $office = app(ReturnOfficeResolver::class)
+        ->resolveForPickup(Point::makeGeodetic(32.8872, 13.1913));
+
+    expect($office->id)->toBe($o['near']->id);
 });
 
 it('routes a boundary-point pickup through its region office', function (): void {
     $world = TestWorld::create();
+    $o = splitOffices($world);
 
+    // On the region's south edge — ST_Contains misses this, ST_Covers does not.
     $office = app(ReturnOfficeResolver::class)
         ->resolveForPickup(Point::makeGeodetic(32.80, 13.20));
 
-    expect($office->id)->toBe($world['office']->id);
+    expect($office->id)->toBe($o['far']->id);
 });
+
+it('ignores a soft-deleted office when routing', function (): void {
+    $world = TestWorld::create();
+    $o = splitOffices($world);
+
+    // Soft-delete the region's office. The raw SQL must skip it rather than select its id
+    // and hand it to findOrFail(), which applies the SoftDeletes scope and would throw.
+    $o['far']->delete();
+
+    $office = app(ReturnOfficeResolver::class)
+        ->resolveForPickup(Point::makeGeodetic(32.8872, 13.1913));
+
+    expect($office->id)->toBe($o['near']->id);
+});
+```
+
+Add to the imports at the top of the file:
+
+```php
+use App\Models\ServiceArea;
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -400,6 +493,7 @@ In `app/Services/Order/ReturnOfficeResolver.php`, replace the first `DB::selectO
                 AND r.is_active = true
                 AND sa.is_active = true
                 AND o.is_active = true
+                AND o.deleted_at IS NULL
                 AND ST_Covers(r.boundary::geometry, ST_SetSRID(ST_MakePoint(?, ?), 4326)::geometry)
               ORDER BY ST_Contains(r.boundary::geometry, ST_SetSRID(ST_MakePoint(?, ?), 4326)::geometry) DESC,
                        r.id ASC
@@ -512,6 +606,7 @@ post-Task-4, post-Task-5 body — do not reconstruct it from the earlier task:
                 AND r.is_active = true
                 AND sa.is_active = true
                 AND o.is_active = true
+                AND o.deleted_at IS NULL
                 AND ST_Covers(r.boundary::geometry, ST_SetSRID(ST_MakePoint(?, ?), 4326)::geometry)
               ORDER BY ST_Contains(r.boundary::geometry, ST_SetSRID(ST_MakePoint(?, ?), 4326)::geometry) DESC,
                        r.id ASC
@@ -527,6 +622,7 @@ post-Task-4, post-Task-5 body — do not reconstruct it from the earlier task:
             'SELECT id
                FROM office_locations
               WHERE is_active = true
+                AND deleted_at IS NULL
                 AND location IS NOT NULL
               ORDER BY ST_Distance(location, ST_SetSRID(ST_MakePoint(?, ?), 4326)::geography) ASC
               LIMIT 1',
@@ -555,20 +651,68 @@ In `app/Services/Order/FailedDeliveryService.php:336`, change:
             );
 ```
 
-- [ ] **Step 5: Run test to verify it passes**
+- [ ] **Step 5: Prove the caller actually passes it**
 
-Run: `php vendor/bin/pest tests/Feature/Order/ReturnOfficeResolutionTest.php`
-Expected: PASS (4 tests)
+The new parameter is **optional**, so every test in Task 5 Step 1 would still pass if
+`FailedDeliveryService` forgot to supply it. Only a workflow-level test catches that.
 
-- [ ] **Step 6: Run the full suite**
+Append to `tests/Feature/Smoke/OrdersReturnFlowTest.php` (which already provides the
+`$this->createOrder` / `$this->orderToPostPickup` / `$this->driver` / `$this->admin` fixtures):
+
+```php
+it('returns to the snapshotted pickup office, not the current region office', function (): void {
+    $order = ($this->orderToPostPickup)('+218910000399', 'receiver');
+
+    // A distinct active office that is NOT the region's office.
+    $snapshot = \App\Models\OfficeLocation::create([
+        'name' => 'Snapshot Attribution Office',
+        'address' => 'Snapshot address',
+        'location' => \Clickbar\Magellan\Data\Geometries\Point::makeGeodetic(32.8900, 13.1900),
+        'is_active' => true,
+    ]);
+    DB::table('orders')->where('id', $order->id)->update(['pickup_office_id' => $snapshot->id]);
+
+    $failed = app(FailedDeliveryService::class)
+        ->markDeliveryFailedByDriver($this->driver, $order->refresh(), ReturnReason::AddressInvalid);
+
+    expect($failed->return_office_id)->toBe($snapshot->id);
+});
+
+it('falls back to region routing when the snapshotted office is inactive', function (): void {
+    $order = ($this->orderToPostPickup)('+218910000398', 'receiver');
+
+    $snapshot = \App\Models\OfficeLocation::create([
+        'name' => 'Retired Attribution Office',
+        'address' => 'Retired address',
+        'location' => \Clickbar\Magellan\Data\Geometries\Point::makeGeodetic(32.8900, 13.1900),
+        'is_active' => false,
+    ]);
+    DB::table('orders')->where('id', $order->id)->update(['pickup_office_id' => $snapshot->id]);
+
+    $failed = app(FailedDeliveryService::class)
+        ->markDeliveryFailedByDriver($this->driver, $order->refresh(), ReturnReason::AddressInvalid);
+
+    expect($failed->return_office_id)->not->toBe($snapshot->id);
+});
+```
+
+- [ ] **Step 6: Run test to verify it passes**
+
+Run: `php vendor/bin/pest tests/Feature/Order/ReturnOfficeResolutionTest.php tests/Feature/Smoke/OrdersReturnFlowTest.php`
+Expected: PASS. If the workflow test fails while the resolver tests pass, Step 4's caller
+change was not applied — that is exactly the gap this step exists to catch.
+
+- [ ] **Step 7: Run the full suite**
 
 Run: `php vendor/bin/pest`
-Expected: all green.
+Expected: all green **except** possibly `Tests\Feature\Admin\Users\UserDirectoryTest`, which is
+a known pre-existing flake (random faker names colliding with a `?search=` term) tracked
+separately. It is unrelated to this slice — do not "fix" it here.
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 8: Commit**
 
 ```bash
-git add app/Services/Order/ReturnOfficeResolver.php app/Services/Order/FailedDeliveryService.php tests/Feature/Order/ReturnOfficeResolutionTest.php
+git add app/Services/Order/ReturnOfficeResolver.php app/Services/Order/FailedDeliveryService.php tests/Feature/Order/ReturnOfficeResolutionTest.php tests/Feature/Smoke/OrdersReturnFlowTest.php
 git commit -m "feat(returns): prefer the snapshotted pickup office when still active"
 ```
 
@@ -576,7 +720,9 @@ git commit -m "feat(returns): prefer the snapshotted pickup office when still ac
 
 ### Task 6: Read-only preflight report
 
-One command reporting **both** what the corrective backfill would change **and** the zone-invariant violations Slice 1A will enforce. Running it against production is the gate for Task 7 and for Slice 1A's strict migration.
+One command reporting **both** what the corrective backfill would change **and** every zone invariant Slice 1A will enforce. Running it against the persistent target database is the gate for Task 7 and for Slice 1A's strict migration.
+
+It must cover **all** of 1A's invariants, not a convenient subset — a preflight that reports "clean" while 1A's migration then fails is worse than no preflight. The checks below are: region overlap, region-outside-parent, active region with no office, active region under an inactive service area, active region pointing at an inactive/deleted office, and offices whose `service_area_id` cannot be deterministically derived.
 
 **Files:**
 - Create: `app/Console/Commands/ZonePreflightCommand.php`
@@ -633,6 +779,51 @@ it('reports an overlapping active region pair', function (): void {
         ->expectsOutputToContain('overlapping active region pairs: 1')
         ->assertExitCode(1);
 });
+
+it('reports an active region under an inactive service area', function (): void {
+    $world = TestWorld::create();
+
+    ServiceArea::query()
+        ->whereKey($world['region']->service_area_id)
+        ->update(['is_active' => false]);
+
+    $this->artisan('zones:preflight')
+        ->expectsOutputToContain('active regions under an INACTIVE service area: 1')
+        ->assertExitCode(1);
+});
+
+it('reports an active region pointing at a deactivated office', function (): void {
+    $world = TestWorld::create();
+
+    $world['office']->forceFill(['is_active' => false])->save();
+
+    $this->artisan('zones:preflight')
+        ->expectsOutputToContain('active regions referencing an inactive/deleted office: 1')
+        ->assertExitCode(1);
+});
+
+it('reports an office whose service area cannot be derived', function (): void {
+    TestWorld::create();
+
+    // No region_id and no region references it → Slice 1A's backfill cannot resolve it.
+    OfficeLocation::create([
+        'name' => 'Orphan Office',
+        'address' => 'Nowhere',
+        'location' => Point::makeGeodetic(32.8872, 13.1913),
+        'is_active' => true,
+    ]);
+
+    $this->artisan('zones:preflight')
+        ->expectsOutputToContain('offices with no derivable service area (blocks Slice 1A): 1')
+        ->assertExitCode(1);
+});
+```
+
+Add to the imports at the top of the file:
+
+```php
+use App\Models\OfficeLocation;
+use App\Models\ServiceArea;
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -705,6 +896,49 @@ final class ZonePreflightCommand extends Command
         }
         $violations += count($noOffice);
 
+        $inactiveParent = DB::select(
+            'SELECT r.id, r.name, s.name sa
+               FROM regions r
+               JOIN service_areas s ON s.id = r.service_area_id
+              WHERE r.is_active AND NOT s.is_active'
+        );
+        $this->line('active regions under an INACTIVE service area: '.count($inactiveParent));
+        foreach ($inactiveParent as $row) {
+            $this->warn("  - region {$row->id} '{$row->name}' under '{$row->sa}'");
+        }
+        $violations += count($inactiveParent);
+
+        $inactiveOffice = DB::select(
+            'SELECT r.id, r.name, o.name office
+               FROM regions r
+               JOIN office_locations o ON o.id = r.office_id
+              WHERE r.is_active
+                AND (NOT o.is_active OR o.deleted_at IS NOT NULL)'
+        );
+        $this->line('active regions referencing an inactive/deleted office: '.count($inactiveOffice));
+        foreach ($inactiveOffice as $row) {
+            $this->warn("  - region {$row->id} '{$row->name}' -> office '{$row->office}'");
+        }
+        $violations += count($inactiveOffice);
+
+        // Slice 1A makes office_locations.service_area_id required. Backfill derives it from
+        // region_id first, else from the regions referencing the office — but only when those
+        // all agree on ONE service area. Anything else must be mapped by hand before 1A.
+        $unresolved = DB::select(
+            'SELECT o.id, o.name, o.is_active, count(DISTINCT r.service_area_id) n
+               FROM office_locations o
+               LEFT JOIN regions r ON r.office_id = o.id
+              WHERE o.region_id IS NULL
+                AND o.deleted_at IS NULL
+              GROUP BY o.id, o.name, o.is_active
+             HAVING count(DISTINCT r.service_area_id) <> 1'
+        );
+        $this->line('offices with no derivable service area (blocks Slice 1A): '.count($unresolved));
+        foreach ($unresolved as $row) {
+            $this->warn("  - office {$row->id} '{$row->name}' active=".($row->is_active ? 'y' : 'n')." distinct_service_areas={$row->n}");
+        }
+        $violations += count($unresolved);
+
         $this->newLine();
         $this->info('== pending pickup-snapshot corrections ==');
 
@@ -712,6 +946,7 @@ final class ZonePreflightCommand extends Command
             "SELECT count(*) c
                FROM orders o
               WHERE o.pickup_region_id IS NULL
+                AND o.pickup_office_id IS NULL
                 AND o.pickup_location IS NOT NULL
                 AND EXISTS (
                     SELECT 1 FROM regions r
@@ -821,7 +1056,42 @@ it('leaves orders outside every active region untouched', function (): void {
 
     expect(DB::table('orders')->where('id', $far->id)->value('pickup_region_id'))->toBeNull();
 });
+
+it('never overwrites a surviving office snapshot on a partially populated order', function (): void {
+    $world = TestWorld::create();
+
+    // regions.office_id and orders.pickup_office_id are independent nullOnDelete FKs, so a
+    // deleted region leaves the region snapshot NULL while the office snapshot survives.
+    // That office is preserved finance attribution — the backfill must leave it alone.
+    $preserved = OfficeLocation::create([
+        'name' => 'Preserved Attribution Office',
+        'address' => 'Historic',
+        'location' => Point::makeGeodetic(32.8900, 13.1900),
+        'is_active' => true,
+    ]);
+
+    $order = Order::factory()->create([
+        'pickup_location' => Point::makeGeodetic(32.80, 13.20), // (lat, lng) — on the south edge
+    ]);
+    DB::table('orders')->where('id', $order->id)->update([
+        'pickup_region_id' => null,
+        'pickup_office_id' => $preserved->id,
+    ]);
+
+    $this->artisan('zones:backfill-pickup-snapshots --confirm')
+        ->expectsOutputToContain('partially populated')
+        ->assertExitCode(0);
+
+    $row = DB::table('orders')->where('id', $order->id)->first();
+    expect($row->pickup_office_id)->toBe($preserved->id)
+        ->and($row->pickup_region_id)->toBeNull();
+});
 ```
+
+> **Careful with argument order:** `Point::makeGeodetic()` takes **(lat, lng)**, so the
+> boundary point is `Point::makeGeodetic(32.80, 13.20)`. The raw SQL in this plan uses
+> `ST_MakePoint(lng, lat)` — the opposite order. Getting these backwards silently produces a
+> point in the wrong hemisphere and a confusingly passing/failing test.
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -867,6 +1137,7 @@ final class BackfillPickupSnapshotsCommand extends Command
             "SELECT count(*) c
                FROM orders o
               WHERE o.pickup_region_id IS NULL
+                AND o.pickup_office_id IS NULL
                 AND o.pickup_location IS NOT NULL
                 AND EXISTS (
                     SELECT 1 FROM regions r
@@ -876,8 +1147,23 @@ final class BackfillPickupSnapshotsCommand extends Command
                 )"
         )->c;
 
+        // An order can hold a NULL region but a SURVIVING office: regions.office_id and
+        // orders.pickup_office_id are separate nullOnDelete FKs, so deleting a region nulls
+        // the region snapshot while leaving the office snapshot intact. That office is
+        // preserved finance attribution and must never be overwritten — report and skip.
+        $partial = DB::select(
+            'SELECT id, public_id, pickup_office_id
+               FROM orders
+              WHERE pickup_region_id IS NULL
+                AND pickup_office_id IS NOT NULL'
+        );
+
         $this->info("orders with NULL pickup_region_id (before): {$before}");
-        $this->info("resolvable via ST_Covers: {$candidates}");
+        $this->info("resolvable via ST_Covers (both snapshots null): {$candidates}");
+        $this->line('partially populated (region null, office SET) — SKIPPED: '.count($partial));
+        foreach ($partial as $row) {
+            $this->warn("  - order {$row->public_id} retains pickup_office_id={$row->pickup_office_id}");
+        }
 
         if (! $this->option('confirm')) {
             $this->warn('DRY RUN — nothing written. Re-run with --confirm once zones:preflight is reviewed.');
@@ -896,6 +1182,7 @@ final class BackfillPickupSnapshotsCommand extends Command
                       JOIN regions r ON r.is_active
                       JOIN service_areas sa ON sa.id = r.service_area_id AND sa.is_active
                      WHERE o2.pickup_region_id IS NULL
+                       AND o2.pickup_office_id IS NULL
                        AND o2.pickup_location IS NOT NULL
                        AND ST_Covers(r.boundary::geometry, o2.pickup_location::geometry)
                      ORDER BY o2.id,
@@ -961,15 +1248,25 @@ git commit -m "docs: record Zone Management Slice 0"
 
 ## Deployment runbook
 
+Run against the **persistent target database** — any shared dev, staging, or demo instance whose
+order history someone relies on. There is no production environment yet, so on a freshly migrated
+database steps 3–5 are expected to be a **no-op**; that is a pass, not a problem.
+
 1. Merge Slice 0.
-2. Run `php artisan zones:preflight` **against production**. Review both sections.
+2. Run `php artisan zones:preflight`. Review both sections.
 3. Run `php artisan zones:backfill-pickup-snapshots` (dry run) and confirm the counts match the preflight.
-4. Get explicit sign-off on the finance-attribution shift.
+4. Get explicit sign-off on the finance-attribution shift **if the dry run reports a non-zero count**.
 5. Run `php artisan zones:backfill-pickup-snapshots --confirm`.
 6. Re-run `zones:preflight`; the pending-corrections count should be 0.
 7. Only then begin Slice 1A.
 
-Any invariant violations reported in step 2 must be resolved by fixing the seeders and the affected production rows **before** Slice 1A's strict migration, per the locked decision.
+Any invariant violations reported in step 2 must be resolved — fix the **seeders** and the affected
+rows — **before** Slice 1A's strict migration, per the locked decision. The local dev database is
+already known to carry one: two active regions in total containment (see the spec's preflight notes).
+
+Any orders listed as **partially populated** (region null, office set) are preserved finance
+attribution. The backfill deliberately skips them; resolving them is a separate, manual decision
+and must not be folded into this command.
 
 ## Out of scope
 
