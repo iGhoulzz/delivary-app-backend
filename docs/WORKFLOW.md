@@ -2,7 +2,7 @@
 
 > The single source of truth for **how** we build a milestone — roles, worktrees, branches,
 > slicing, review, verification, and closeout. This consolidates the process that was previously
-> scattered across `docs/CLAUDE.md`, `docs/CODEX.md`, and the `SYSTEM_SPECIFICATION.md §17`
+> scattered across `CLAUDE.md`, `docs/CODEX.md`, and the `SYSTEM_SPECIFICATION.md §17`
 > milestone notes. `docs/CODEX.md` remains the **running implementation log** (one entry per
 > slice); this doc is the **process**.
 
@@ -17,7 +17,7 @@
 | Strengths used for | Domain core, financial/stateful services, policies, cross-review | Mechanical/parallel slices, HTTP wiring, scaffolding, second-opinion review |
 | Test DB | `delivary_app_testing` | `delivary_app_testing_codex` (per-worktree, see §4) |
 
-Both agents are senior Laravel engineers following `docs/CLAUDE.md` (strict types, `final`,
+Both agents are senior Laravel engineers following `CLAUDE.md` in the repository root (strict types, `final`,
 FormRequests, services-not-controllers, Pest). Neither merges to `main` without the other's
 review.
 
@@ -25,7 +25,7 @@ review.
 
 ```
 brainstorm ──> spec ──> plan (sliced) ──> execute slices ──> verify ──> cross-review ──> merge ──> docs closeout
- (skill)      specs/      plans/          (worktrees)        (gates)      (PRs)          (order)     (CLAUDE/§17/CODEX)
+ (skill)      specs/      plans/          (worktrees)        (gates)      (PRs)          (order)     (STATE/§17/CODEX)
 ```
 
 1. **Brainstorm** (`superpowers:brainstorming`) → a design doc in `docs/superpowers/specs/YYYY-MM-DD-<topic>-design.md`. Locked decisions live here.
@@ -91,7 +91,7 @@ php artisan migrate:status               # no unexpected pending migrations
 ## 8. Closeout (after smoke passes — not before)
 
 1. `docs/CODEX.md` — append the slice's implementation-log entry (files added/updated, behaviour, verification results). Codex owns its entries; Claude appends its own.
-2. `docs/CLAUDE.md` — update **"Current Project State"** (cumulative status + endpoint table).
+2. `docs/PROJECT_STATE.md` — add the milestone (status, locked decisions, gotchas). Change the root `CLAUDE.md` only if a rule or convention changed, or to update its short "Current state" paragraph; it is loaded into every session, so history does not go there.
 3. `docs/SYSTEM_SPECIFICATION.md §17` — add the milestone subsection.
 4. Mark the spec/plan implemented.
 5. Update agent memory handoff (`status_milestones_handoff`).
@@ -101,9 +101,9 @@ php artisan migrate:status               # no unexpected pending migrations
 - [ ] Spec exists + reviewed (`specs/`)
 - [ ] Plan exists + sliced with owners + merge order (`plans/`)
 - [ ] Each agent on its own branch in its own worktree, isolated test DB
-- [ ] TDD, frequent commits, follow `docs/CLAUDE.md` style
+- [ ] TDD, frequent commits, follow `CLAUDE.md` style
 - [ ] Phase 1 (stubs) before a dependency merges; Phase 2 (rebase) after
 - [ ] Verification gates green (Pint / Pest / routes / migrate / smokes)
 - [ ] Cross-review done; reviewer notes addressed; merged in dependency order
 - [ ] Security review if auth/money/moderation touched
-- [ ] Docs closeout (CODEX log, CLAUDE state, §17, memory)
+- [ ] Docs closeout (CODEX log, PROJECT_STATE, §17, memory)
